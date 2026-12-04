@@ -6,10 +6,13 @@ Run pytest to test the GLM algorithm locally using MockNetwork.
 """
 
 import os
+import re
 import pytest
 
 import numpy as np
 import pandas as pd
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
 from pathlib import Path
 from copy import deepcopy
 
@@ -18,6 +21,8 @@ from vantage6.algorithm.tools.exceptions import (
     UserInputError,
     PrivacyThresholdViolation,
     NodePermissionException,
+    DataError,
+    AlgorithmExecutionError,
 )
 
 current_path = Path(__file__).parent
@@ -288,8 +293,11 @@ def test_central_until_convergence_binomial(assert_almost_equal: callable):
     assert details["num_variables"] == 6
 
 
+@pytest.mark.filterwarnings("ignore:The Log link function:UserWarning")
 def test_central_until_convergence_binomial_rr(assert_almost_equal: callable):
-    _, client, databases, org_ids = get_mock_network_binomial()
+    """Log-link (relative risk) binomial must match a pooled statsmodels Log-link fit"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    _, client, databases, org_ids = get_mock_network_binomial([df_a, df_b, df_c])
     central_task = client.task.create(
         method="glm",
         arguments={
@@ -306,22 +314,41 @@ def test_central_until_convergence_binomial_rr(assert_almost_equal: callable):
     results = client.wait_for_results(central_task.get("id"))
 
     coefficients = results[0]["coefficients"]
-    assert_almost_equal(coefficients["beta"]["Intercept"], -3.22909)
-
-    rr = {
-        var: round(float(np.exp(coef)), 6) for var, coef in coefficients["beta"].items()
-    }
-    assert_almost_equal(rr["Intercept"], 0.0396)
-    assert_almost_equal(rr["gre"], 1.0023)
-    assert_almost_equal(rr["gpa"], 2.2053)
-    assert_almost_equal(rr["rank[T.2]"], 0.1610)
-    assert_almost_equal(rr["rank[T.3]"], 0.0993)
-    assert_almost_equal(rr["rank[T.4]"], 0.0852)
-
     details = results[0]["details"]
+
+    # pooled reference: statsmodels on the same rows, binomial with log link
+    pooled = pd.concat([df_a, df_b, df_c], ignore_index=True)
+    reference = smf.glm(
+        "admit ~ gre + gpa + C(rank, Treatment(reference=1))",
+        data=pooled,
+        family=sm.families.Binomial(sm.families.links.Log()),
+    ).fit()
+
+    def simplify(name: str) -> str:
+        return name.replace("C(rank, Treatment(reference=1))[T.", "rank[T.")
+
+    for name, ref_beta in reference.params.items():
+        np.testing.assert_allclose(
+            float(coefficients["beta"][simplify(name)]), float(ref_beta), rtol=1e-4
+        )
+    for name, ref_bse in reference.bse.items():
+        np.testing.assert_allclose(
+            float(coefficients["std_error"][simplify(name)]),
+            float(ref_bse),
+            rtol=1e-4,
+        )
+
+    # reference values from the pooled statsmodels fit
+    assert_almost_equal(coefficients["beta"]["Intercept"], -3.011994)
+    assert_almost_equal(coefficients["beta"]["rank[T.2]"], -0.320824)
+    assert_almost_equal(coefficients["beta"]["rank[T.3]"], -0.767611)
+    assert_almost_equal(coefficients["beta"]["rank[T.4]"], -0.954941)
+
     assert details["converged"] == True
     assert details["dispersion"] == 1
     assert details["is_dispersion_estimated"] == False
+    assert_almost_equal(details["deviance"], 460.0214)
+    assert_almost_equal(details["null_deviance"], 499.9765)
 
 
 def test_central_binomial_with_formula(assert_almost_equal: callable):
@@ -526,3 +553,397 @@ def test_wrong_user_input():
             organizations=[org_ids[0]],
             databases=databases,
         )
+
+
+def assert_raised(excinfo, expected_exception):
+    """Assert that the expected exception was raised.
+
+    MockNetwork wraps exceptions raised in the algorithm code in
+    SystemExit(1); the original exception is then available as __context__.
+    """
+    if isinstance(excinfo.value, SystemExit):
+        context = excinfo.value.__context__
+        assert isinstance(
+            context, expected_exception
+        ), f"Expected {expected_exception.__name__} in __context__, got {context!r}"
+    else:
+        assert isinstance(excinfo.value, expected_exception)
+
+
+def test_family_name_is_case_insensitive(assert_almost_equal: callable):
+    """A capitalised family name should behave the same as lowercase"""
+    _, client, databases, org_ids = get_mock_network_poisson()
+    central_task = client.task.create(
+        method="glm",
+        arguments={
+            "outcome_variable": "num_awards",
+            "predictor_variables": ["prog", "math"],
+            "family": "Poisson",
+            "category_reference_values": {"prog": "General"},
+        },
+        organizations=[org_ids[0]],
+        databases=databases,
+    )
+    results = client.wait_for_results(central_task.get("id"))
+
+    coefficients = results[0]["coefficients"]
+    details = results[0]["details"]
+    assert_almost_equal(coefficients["beta"]["Intercept"], -5.24712)
+    assert_almost_equal(coefficients["beta"]["math"], 0.07015)
+    assert details["converged"] == True
+
+
+def test_invalid_max_iterations_and_tolerance():
+    """max_iterations < 1 and tolerance_level <= 0 must raise UserInputError"""
+    _, client, databases, org_ids = get_mock_network_poisson()
+    arguments = {
+        "outcome_variable": "num_awards",
+        "predictor_variables": ["prog", "math"],
+        "family": "poisson",
+    }
+    task_kwargs = {
+        "method": "glm",
+        "organizations": [org_ids[0]],
+        "databases": databases,
+    }
+
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        wrong_arguments = deepcopy(arguments)
+        wrong_arguments["max_iterations"] = 0
+        client.task.create(arguments=wrong_arguments, **task_kwargs)
+    assert_raised(excinfo, UserInputError)
+
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        wrong_arguments = deepcopy(arguments)
+        wrong_arguments["tolerance_level"] = 0
+        client.task.create(arguments=wrong_arguments, **task_kwargs)
+    assert_raised(excinfo, UserInputError)
+
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        wrong_arguments = deepcopy(arguments)
+        wrong_arguments["tolerance_level"] = -1e-8
+        client.task.create(arguments=wrong_arguments, **task_kwargs)
+    assert_raised(excinfo, UserInputError)
+
+
+def test_survival_requires_sensor_column_regardless_of_case():
+    """family='SURVIVAL' without survival_sensor_column must raise UserInputError"""
+    _, client, databases, org_ids = get_mock_network_survival()
+    arguments = {
+        "outcome_variable": "status",
+        "predictor_variables": ["sex", "age"],
+        "family": "SURVIVAL",
+    }
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, UserInputError)
+
+
+def test_binomial_rejects_outcome_outside_unit_interval():
+    """Binomial outcomes must be 0/1 or proportions in [0, 1]"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    df_a = deepcopy(df_a)
+    df_a.loc[df_a.index[0], "admit"] = 2
+    _, client, databases, org_ids = get_mock_network_binomial([df_a, df_b, df_c])
+    arguments = {
+        "outcome_variable": "admit",
+        "predictor_variables": ["gre", "gpa"],
+        "family": "binomial",
+    }
+    with pytest.raises((DataError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, DataError)
+
+
+def test_binomial_log_link_rejects_proportions():
+    """With the log link, proportions are not allowed - only 0/1"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    df_a = deepcopy(df_a)
+    df_a["admit"] = df_a["admit"].astype(float)
+    df_a.loc[df_a.index[0], "admit"] = 0.5
+    _, client, databases, org_ids = get_mock_network_binomial([df_a, df_b, df_c])
+    arguments = {
+        "outcome_variable": "admit",
+        "predictor_variables": ["gre", "gpa"],
+        "family": "binomial",
+        "link_function": "log",
+    }
+    with pytest.raises((DataError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, DataError)
+
+
+def test_poisson_rejects_non_integer_and_negative_outcomes():
+    """Poisson outcomes must be non-negative integers"""
+    df_a, df_b, df_c = _load_family_dfs("poisson")
+    arguments = {
+        "outcome_variable": "num_awards",
+        "predictor_variables": ["prog", "math"],
+        "family": "poisson",
+    }
+
+    for bad_value in (0.5, -1):
+        df_a_bad = deepcopy(df_a)
+        df_a_bad["num_awards"] = df_a_bad["num_awards"].astype(float)
+        df_a_bad.loc[df_a_bad.index[0], "num_awards"] = bad_value
+        _, client, databases, org_ids = get_mock_network_poisson([df_a_bad, df_b, df_c])
+        with pytest.raises((DataError, SystemExit)) as excinfo:
+            client.task.create(
+                method="glm",
+                arguments=arguments,
+                organizations=[org_ids[0]],
+                databases=databases,
+            )
+        assert_raised(excinfo, DataError)
+
+
+def test_collinear_predictors_raise_clear_error():
+    """A singular design matrix must raise a clear error, not a raw LinAlgError"""
+    df_a, df_b, df_c = _load_family_dfs("poisson")
+    dfs = []
+    for df in (df_a, df_b, df_c):
+        df = deepcopy(df)
+        df["math2"] = 2 * df["math"]
+        dfs.append(df)
+    _, client, databases, org_ids = get_mock_network_poisson(dfs)
+    arguments = {
+        "outcome_variable": "num_awards",
+        "predictor_variables": ["math", "math2"],
+        "family": "poisson",
+    }
+    with pytest.raises((AlgorithmExecutionError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, AlgorithmExecutionError)
+
+
+def test_perfect_fit_converges_without_division_by_zero(assert_almost_equal: callable):
+    """A perfect fit (deviance exactly 0) must converge, not raise ZeroDivisionError"""
+    dfs = []
+    for df in _load_family_dfs("gaussian"):
+        df = deepcopy(df)
+        df["Volume"] = 2 * df["Girth"] + 1
+        dfs.append(df)
+    _, client, databases, org_ids = get_mock_network("gaussian", dfs)
+    central_task = client.task.create(
+        method="glm",
+        arguments={
+            "outcome_variable": "Volume",
+            "predictor_variables": ["Girth"],
+            "family": "gaussian",
+        },
+        organizations=[org_ids[0]],
+        databases=databases,
+    )
+    results = client.wait_for_results(central_task.get("id"))
+
+    coefficients = results[0]["coefficients"]
+    details = results[0]["details"]
+    assert details["converged"] == True
+    assert_almost_equal(details["deviance"], 0)
+    assert_almost_equal(coefficients["beta"]["Intercept"], 1.0)
+    assert_almost_equal(coefficients["beta"]["Girth"], 2.0)
+
+
+def test_negative_final_deviance_raises_error(monkeypatch):
+    """A negative or non-finite final deviance must raise a clear error, not be
+    reported as a converged result (e.g. log link driving mu outside (0, 1))"""
+    import importlib
+
+    central = importlib.import_module("v6-glm-py.central")
+    _, client, databases, org_ids = get_mock_network_binomial()
+    real_compute_deviance = central._compute_deviance
+
+    def fake_compute_deviance(partials):
+        result = real_compute_deviance(partials)
+        result["new"] = -1.0
+        return result
+
+    monkeypatch.setattr(central, "_compute_deviance", fake_compute_deviance)
+    arguments = {
+        "outcome_variable": "admit",
+        "predictor_variables": ["gre", "gpa"],
+        "family": "binomial",
+        "max_iterations": 1,
+    }
+    with pytest.raises((AlgorithmExecutionError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, AlgorithmExecutionError)
+
+
+def test_get_categorical_levels_unions_forced_and_string_columns():
+    """String columns are detected even when categorical_predictors is set,
+    and missing values are excluded from the reported levels"""
+    df = pd.DataFrame(
+        {
+            "y": [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+            "group": [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2],
+            "city": ["a", "b", "a", "b", "a", "b", "a", None, "a", "b", "a", "b"],
+        }
+    )
+    _, client, databases, org_ids = get_mock_network("poisson", [df, df, df])
+    task = client.task.create(
+        method="get_categorical_levels",
+        arguments={
+            "columns": ["y", "group", "city"],
+            "categorical_predictors": ["group"],
+        },
+        organizations=[org_ids[0]],
+        databases=databases,
+    )
+    results = client.wait_for_results(task.get("id"))
+
+    levels = results[0]
+    assert set(levels["group"]) == {1, 2}
+    # the string column is included despite categorical_predictors being set,
+    # and the missing value is not reported as a level
+    assert set(levels["city"]) == {"a", "b"}
+
+
+def assert_matches_pooled_statsmodels(coefficients, pooled, formula, family):
+    """Compare federated coefficients against a pooled statsmodels fit on the
+    same rows (rtol 1e-4)"""
+    families = {
+        "binomial": sm.families.Binomial(),
+        "poisson": sm.families.Poisson(),
+        "gaussian": sm.families.Gaussian(),
+    }
+    reference = smf.glm(formula, data=pooled, family=families[family]).fit()
+
+    def simplify(name: str) -> str:
+        name = re.sub(
+            r"C\(([^,]+), Treatment\(reference=[^\)]+\)\)\[([^\]]+)\]",
+            r"\1[\2]",
+            name,
+        )
+        return re.sub(r"C\(([^,\)]+)\)\[([^\]]+)\]", r"\1[\2]", name)
+
+    for name, ref_beta in reference.params.items():
+        np.testing.assert_allclose(
+            float(coefficients["beta"][simplify(name)]), float(ref_beta), rtol=1e-4
+        )
+
+
+BINOMIAL_FORMULA = "admit ~ gre + gpa + C(rank, Treatment(reference=1))"
+BINOMIAL_ARGUMENTS = {
+    "outcome_variable": "admit",
+    "predictor_variables": ["gre", "gpa", "rank"],
+    "family": "binomial",
+    "categorical_predictors": ["rank"],
+    "category_reference_values": {"rank": 1},
+}
+
+
+def run_binomial(dfs):
+    _, client, databases, org_ids = get_mock_network_binomial(dfs)
+    central_task = client.task.create(
+        method="glm",
+        arguments=BINOMIAL_ARGUMENTS,
+        organizations=[org_ids[0]],
+        databases=databases,
+    )
+    results = client.wait_for_results(central_task.get("id"))
+    return results[0]
+
+
+def test_node_lacking_a_middle_level():
+    """A node without one of the levels must not distort the global fit"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    df_a = df_a.loc[df_a["rank"] != 3].reset_index(drop=True)
+    result = run_binomial([df_a, df_b, df_c])
+    assert result["details"]["converged"] == True
+    pooled = pd.concat([df_a, df_b, df_c], ignore_index=True)
+    assert_matches_pooled_statsmodels(
+        result["coefficients"], pooled, BINOMIAL_FORMULA, "binomial"
+    )
+
+
+def test_last_node_lacking_a_level():
+    """The last node lacking a level must not crash the computation"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    df_c = df_c.loc[df_c["rank"] != 4].reset_index(drop=True)
+    result = run_binomial([df_a, df_b, df_c])
+    assert result["details"]["converged"] == True
+    pooled = pd.concat([df_a, df_b, df_c], ignore_index=True)
+    assert_matches_pooled_statsmodels(
+        result["coefficients"], pooled, BINOMIAL_FORMULA, "binomial"
+    )
+
+
+def test_node_lacking_the_reference_level():
+    """A node without the reference level must build the same design columns"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    df_a = df_a.loc[df_a["rank"] != 1].reset_index(drop=True)
+    result = run_binomial([df_a, df_b, df_c])
+    assert result["details"]["converged"] == True
+    pooled = pd.concat([df_a, df_b, df_c], ignore_index=True)
+    assert_matches_pooled_statsmodels(
+        result["coefficients"], pooled, BINOMIAL_FORMULA, "binomial"
+    )
+
+
+def test_string_column_with_categorical_predictors_set():
+    """A string column must be harmonised across nodes even when
+    categorical_predictors is set (it used to be ignored then)"""
+    rng = np.random.default_rng(42)
+    n = 300
+    x = rng.normal(size=n)
+    df = pd.DataFrame(
+        {
+            "y": (rng.poisson(np.exp(0.3 * x)) > 0).astype(int),
+            "grp": rng.integers(1, 4, size=n),
+            "city": rng.choice(["a", "b", "c"], size=n),
+            "x": x,
+        }
+    )
+    df_a, df_b, df_c = df.iloc[0::3], df.iloc[1::3], df.iloc[2::3]
+    # node b lacks city level "c"
+    df_b = df_b.loc[df_b["city"] != "c"].reset_index(drop=True)
+    dfs = [df_a.reset_index(drop=True), df_b, df_c.reset_index(drop=True)]
+    _, client, databases, org_ids = get_mock_network("poisson", dfs)
+    arguments = {
+        "outcome_variable": "y",
+        "predictor_variables": ["grp", "city", "x"],
+        "family": "poisson",
+        "categorical_predictors": ["grp"],
+    }
+    central_task = client.task.create(
+        method="glm",
+        arguments=arguments,
+        organizations=[org_ids[0]],
+        databases=databases,
+    )
+    results = client.wait_for_results(central_task.get("id"))
+    result = results[0]
+    assert result["details"]["converged"] == True
+    pooled = pd.concat(dfs, ignore_index=True)
+    assert_matches_pooled_statsmodels(
+        result["coefficients"],
+        pooled,
+        "y ~ C(grp) + C(city) + x",
+        "poisson",
+    )

@@ -44,4 +44,16 @@ packages = ["v6-glm-py"]
 [dependency-groups]
 dev = [
   "pytest",
+  "vantage6-algorithm-tools>=5.0.3",
+  # vantage6-common >= 5.1 imports keycloak at module load but does not declare it
+  "python-keycloak",
+]
+
+integration = [
+  # test/integration sandbox suite
+  "docker",
+  "pyyaml",
+  "requests",
+  # the 5.x CLI/client the suite drives the sandbox with
+  "vantage6>=5.1",
 ]

@@ -58,7 +58,7 @@ def get_family(family: str, link_function: str | None = None) -> Family:
     elif family == Family.BINOMIAL.value:
         # Handle custom link function for binomial family
         if link_function == 'log':
-            return sm.families.Binomial(sm.families.links.log())
+            return sm.families.Binomial(sm.families.links.Log())
         elif link_function == 'logit' or link_function is None:
             return sm.families.Binomial()  # default uses logit link_function
     elif family == Family.GAUSSIAN.value:
@@ -225,15 +225,40 @@ class GLMDataManager:
         self.mu_start: pd.Series | None = None
 
         self._privacy_checks()
+        self._check_outcome()
 
-        # Additional check for binomial family with log link_function
-        if self.family_str == Family.BINOMIAL.value and self.link_function == 'log':
-            # Check if response variable contains only 0s and 1s
-            unique_values = set(self.y.squeeze().unique())
-            if not unique_values.issubset({0, 1}):
+    def _check_outcome(self) -> None:
+        """
+        Check that the outcome variable is valid for the chosen family.
+
+        Raises
+        ------
+        DataError
+            If the outcome variable contains values that are impossible for
+            the chosen family. The offending values are not included in the
+            error message.
+        """
+        # missing values are out of scope here; only check the present values
+        y = self.y.squeeze().dropna()
+
+        if self.family_str == Family.BINOMIAL.value:
+            if self.link_function == "log":
+                # relative risks require binary outcomes
+                if not set(y.unique()).issubset({0, 1}):
+                    raise DataError(
+                        "For binomial family with log link_function (relative "
+                        "risks), the response variable must contain only 0s and 1s."
+                    )
+            elif not ((y >= 0) & (y <= 1)).all():
                 raise DataError(
-                    "For binomial family with log link_function (relative risks), "
-                    "the response variable must contain only 0s and 1s."
+                    "For binomial family, the response variable must contain only "
+                    "0s and 1s or proportions between 0 and 1."
+                )
+        elif self.family_str == Family.POISSON.value:
+            if not ((y >= 0) & (y == np.floor(y))).all():
+                raise DataError(
+                    "For poisson family, the response variable must contain only "
+                    "non-negative integers."
                 )
 
     def compute_eta(
@@ -344,10 +369,69 @@ class GLMDataManager:
             A tuple containing the predictor variable y and the design matrix X
         """
         info("Creating design matrix X and predictor variable y")
+        if categorical_levels:
+            # Seed every categorical column with the global levels, so that every
+            # node builds the same design columns in the same order - including
+            # nodes that lack the reference level or any other level
+            for col, levels in categorical_levels.items():
+                if col in self.df.columns:
+                    self.df[col] = self.df[col].astype(
+                        pd.CategoricalDtype(categories=levels)
+                    )
         y, X = Formula(self.formula).get_model_matrix(self.df)
         X.columns = self._simplify_column_names(X.columns)
-        X = self._add_missing_categorical_levels(X, categorical_levels)
+        X = self._harmonise_design_columns(X, categorical_levels)
         return y, X
+
+    def _harmonise_design_columns(
+        self, design_matrix: pd.DataFrame, categorical_levels: dict | None
+    ) -> pd.DataFrame:
+        """
+        Make the design columns identical on every node: drop the reference
+        level's dummy column if the formula engine kept it, add columns for
+        levels missing on this node as all-zero, and order the columns
+        deterministically
+        """
+        if categorical_levels is None:
+            return design_matrix
+
+        references = self._reference_levels(categorical_levels)
+        for col, col_levels in categorical_levels.items():
+            # only harmonise columns the formula actually encodes as categorical
+            if not (
+                f"C({col}" in self.formula
+                or any(c.startswith(f"{col}[T.") for c in design_matrix.columns)
+            ):
+                continue
+            reference = references.get(col)
+            for level in col_levels:
+                column_name = f"{col}[T.{level}]"
+                if reference is not None and str(level) == str(reference):
+                    design_matrix = design_matrix.drop(
+                        columns=[column_name], errors="ignore"
+                    )
+                elif column_name not in design_matrix.columns:
+                    design_matrix[column_name] = 0
+
+        dummy_columns = sorted(c for c in design_matrix.columns if "[T." in c)
+        other_columns = [c for c in design_matrix.columns if "[T." not in c]
+        return design_matrix.reindex(columns=other_columns + dummy_columns)
+
+    def _reference_levels(self, categorical_levels: dict) -> dict:
+        """
+        The reference level per categorical column: the explicit Treatment
+        reference in the formula if present, else the first global level
+        """
+        references = {}
+        for match in re.finditer(
+            r"C\(([^,]+), Treatment\(reference=([^)]+)\)\)", self.formula
+        ):
+            col = match.group(1).strip()
+            ref = match.group(2).strip().strip("'\"")
+            references[col] = ref
+        for col, levels in categorical_levels.items():
+            references.setdefault(col, levels[0])
+        return references
 
     def _add_missing_categorical_levels(
         self, design_matrix: pd.DataFrame, categorical_levels: dict | None
@@ -365,7 +449,9 @@ class GLMDataManager:
             existing_levels = self.df[col].unique()
             missing_levels = set(col_levels) - set(existing_levels)
             for level in missing_levels:
-                design_matrix[f"{col}[T.{level}]"] = 0
+                column_name = f"{col}[T.{level}]"
+                if column_name not in design_matrix.columns:
+                    design_matrix[column_name] = 0
         return design_matrix
 
     def _privacy_checks(self) -> None:
