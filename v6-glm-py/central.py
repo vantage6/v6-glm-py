@@ -97,6 +97,10 @@ def glm(
         The results of the GLM computation, including the coefficients and details of
         the computation.
     """
+    # Normalise the family name once, so that all downstream checks and
+    # comparisons are case-insensitive
+    family = family.strip().lower()
+
     # Select all organizations in the collaboration/study if not provided by the user
     if not organizations_to_include:
         organizations = client.organization.list()
@@ -112,6 +116,8 @@ def glm(
         predictor_variables,
         survival_sensor_column,
         link_function,
+        tolerance_level,
+        max_iterations,
     )
 
     if not formula and outcome_variable:
@@ -134,7 +140,7 @@ def glm(
             iteration=iteration,
             client=client,
             formula=formula,
-            family=family.lower(),
+            family=family,
             categorical_predictors=categorical_predictors,
             survival_sensor_column=survival_sensor_column,
             tolerance_level=tolerance_level,
@@ -153,6 +159,16 @@ def glm(
             warning(" - Maximum number of iterations reached!")
             break
         iteration += 1
+
+    # A negative or non-finite final deviance means the model could not be fitted -
+    # e.g. the binomial log link driving a fitted probability outside (0, 1). Stop
+    # with a clear error instead of reporting it as a converged result.
+    if not np.isfinite(deviance["new"]) or deviance["new"] < 0:
+        raise AlgorithmExecutionError(
+            "The model could not be fitted: the final deviance is negative or "
+            "non-finite. With the binomial family and the log link, this happens "
+            "when a fitted probability leaves the (0, 1) interval."
+        )
 
     # after the iteration, return the final results
     info("Preparing final results")
@@ -295,15 +311,14 @@ def _do_iteration(
     total_deviance = _compute_deviance(deviance_partials)
     info(" - Deviance computed!")
 
-    # check if the algorithm has converged
+    # check if the algorithm has converged, using R's convergence criterion
+    # |dev - dev_old| / (|dev| + 0.1), which also removes the division by zero
+    # when the deviance is exactly 0 (perfect fit)
     converged = False
-    if total_deviance["new"] == 0:
-        # Safety check to avoid division by zero
-        converged = True
-    convergence_criterion = (
-        abs(total_deviance["old"] - total_deviance["new"]) / total_deviance["new"]
+    convergence_criterion = abs(total_deviance["old"] - total_deviance["new"]) / (
+        abs(total_deviance["new"]) + 0.1
     )
-    if convergence_criterion < tolerance_level:
+    if total_deviance["new"] == 0 or convergence_criterion < tolerance_level:
         converged = True
     return converged, new_betas, total_deviance
 
@@ -364,8 +379,14 @@ def _compute_central_betas(
     XTX_np = XTX_sum.to_numpy()
     XTz_np = XTz_sum.to_numpy()
 
-    beta_estimates = np.linalg.solve(XTX_np, XTz_np).flatten()
-    std_error_betas = np.sqrt(np.diag(np.linalg.inv(XTX_np) * dispersion))
+    try:
+        beta_estimates = np.linalg.solve(XTX_np, XTz_np).flatten()
+        std_error_betas = np.sqrt(np.diag(np.linalg.inv(XTX_np) * dispersion))
+    except np.linalg.LinAlgError:
+        raise AlgorithmExecutionError(
+            "The design matrix is singular, which usually means the predictor "
+            "variables are collinear. Please remove collinear predictor variables."
+        )
 
     # add the indices back to the beta estimates
     indices = pd.DataFrame(partial_betas[0]["XTX"]).index
@@ -612,6 +633,8 @@ def _check_input(
     predictor_variables: list[str] | None,
     survival_sensor_column: str | None,
     link_function: str | None = None,
+    tolerance_level: float = DEFAULT_TOLERANCE,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
 ) -> None:
     """
     Check that the input is valid
@@ -621,7 +644,7 @@ def _check_input(
     organizations_to_include : list[int]
         The organizations to include in the computation
     family : str
-        The family of the GLM
+        The family of the GLM (already normalised to lowercase)
     formula : str | None
         The formula to use for the GLM
     outcome_variable : str | None
@@ -632,6 +655,10 @@ def _check_input(
         The survival_sensor_column value
     link_function : str, optional
         The link function to use for binomial family
+    tolerance_level : float, optional
+        The tolerance level for the convergence of the algorithm
+    max_iterations : int, optional
+        The maximum number of iterations for the algorithm
 
     Raises
     ------
@@ -642,7 +669,16 @@ def _check_input(
         raise UserInputError("No organizations provided in the input.")
 
     # call get_family to check if the family is valid
-    get_family(family.lower(), link_function)
+    get_family(family, link_function)
+
+    if max_iterations < 1:
+        raise UserInputError(
+            f"max_iterations must be at least 1, got {max_iterations}."
+        )
+    if tolerance_level <= 0:
+        raise UserInputError(
+            f"tolerance_level must be greater than 0, got {tolerance_level}."
+        )
 
     min_orgs = get_env_var(
         ENVVAR_MINIMUM_ORGANIZATIONS, DEFAULT_MINIMUM_ORGANIZATIONS, as_type="int"
@@ -671,13 +707,13 @@ def _check_input(
         )
 
     # Add validation for link_function function
-    if link_function and family.lower() != Family.BINOMIAL.value:
+    if link_function and family != Family.BINOMIAL.value:
         raise UserInputError(
             f"Link function '{link_function}' specified but family is not binomial. "
             "Link function can only be used with the binomial family."
         )
 
-    if link_function and family.lower() == Family.BINOMIAL.value:
+    if link_function and family == Family.BINOMIAL.value:
         valid_links = ["logit", "log"]
         if link_function not in valid_links:
             raise UserInputError(
