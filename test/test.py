@@ -18,6 +18,8 @@ from vantage6.algorithm.tools.exceptions import (
     UserInputError,
     PrivacyThresholdViolation,
     NodePermissionException,
+    DataError,
+    AlgorithmExecutionError,
 )
 
 current_path = Path(__file__).parent
@@ -526,3 +528,184 @@ def test_wrong_user_input():
             organizations=[org_ids[0]],
             databases=databases,
         )
+
+
+def assert_raised(excinfo, expected_exception):
+    """Assert that the expected exception was raised.
+
+    MockNetwork wraps exceptions raised in the algorithm code in
+    SystemExit(1); the original exception is then available as __context__.
+    """
+    if isinstance(excinfo.value, SystemExit):
+        context = excinfo.value.__context__
+        assert isinstance(
+            context, expected_exception
+        ), f"Expected {expected_exception.__name__} in __context__, got {context!r}"
+    else:
+        assert isinstance(excinfo.value, expected_exception)
+
+
+def test_family_name_is_case_insensitive(assert_almost_equal: callable):
+    """A capitalised family name should behave the same as lowercase"""
+    _, client, databases, org_ids = get_mock_network_poisson()
+    central_task = client.task.create(
+        method="glm",
+        arguments={
+            "outcome_variable": "num_awards",
+            "predictor_variables": ["prog", "math"],
+            "family": "Poisson",
+            "category_reference_values": {"prog": "General"},
+        },
+        organizations=[org_ids[0]],
+        databases=databases,
+    )
+    results = client.wait_for_results(central_task.get("id"))
+
+    coefficients = results[0]["coefficients"]
+    details = results[0]["details"]
+    assert_almost_equal(coefficients["beta"]["Intercept"], -5.24712)
+    assert_almost_equal(coefficients["beta"]["math"], 0.07015)
+    assert details["converged"] == True
+
+
+def test_invalid_max_iterations_and_tolerance():
+    """max_iterations < 1 and tolerance_level <= 0 must raise UserInputError"""
+    _, client, databases, org_ids = get_mock_network_poisson()
+    arguments = {
+        "outcome_variable": "num_awards",
+        "predictor_variables": ["prog", "math"],
+        "family": "poisson",
+    }
+    task_kwargs = {
+        "method": "glm",
+        "organizations": [org_ids[0]],
+        "databases": databases,
+    }
+
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        wrong_arguments = deepcopy(arguments)
+        wrong_arguments["max_iterations"] = 0
+        client.task.create(arguments=wrong_arguments, **task_kwargs)
+    assert_raised(excinfo, UserInputError)
+
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        wrong_arguments = deepcopy(arguments)
+        wrong_arguments["tolerance_level"] = 0
+        client.task.create(arguments=wrong_arguments, **task_kwargs)
+    assert_raised(excinfo, UserInputError)
+
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        wrong_arguments = deepcopy(arguments)
+        wrong_arguments["tolerance_level"] = -1e-8
+        client.task.create(arguments=wrong_arguments, **task_kwargs)
+    assert_raised(excinfo, UserInputError)
+
+
+def test_survival_requires_sensor_column_regardless_of_case():
+    """family='SURVIVAL' without survival_sensor_column must raise UserInputError"""
+    _, client, databases, org_ids = get_mock_network_survival()
+    arguments = {
+        "outcome_variable": "status",
+        "predictor_variables": ["sex", "age"],
+        "family": "SURVIVAL",
+    }
+    with pytest.raises((UserInputError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, UserInputError)
+
+
+def test_binomial_rejects_outcome_outside_unit_interval():
+    """Binomial outcomes must be 0/1 or proportions in [0, 1]"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    df_a = deepcopy(df_a)
+    df_a.loc[df_a.index[0], "admit"] = 2
+    _, client, databases, org_ids = get_mock_network_binomial([df_a, df_b, df_c])
+    arguments = {
+        "outcome_variable": "admit",
+        "predictor_variables": ["gre", "gpa"],
+        "family": "binomial",
+    }
+    with pytest.raises((DataError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, DataError)
+
+
+def test_binomial_log_link_rejects_proportions():
+    """With the log link, proportions are not allowed - only 0/1"""
+    df_a, df_b, df_c = _load_family_dfs("binomial")
+    df_a = deepcopy(df_a)
+    df_a["admit"] = df_a["admit"].astype(float)
+    df_a.loc[df_a.index[0], "admit"] = 0.5
+    _, client, databases, org_ids = get_mock_network_binomial([df_a, df_b, df_c])
+    arguments = {
+        "outcome_variable": "admit",
+        "predictor_variables": ["gre", "gpa"],
+        "family": "binomial",
+        "link_function": "log",
+    }
+    with pytest.raises((DataError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, DataError)
+
+
+def test_poisson_rejects_non_integer_and_negative_outcomes():
+    """Poisson outcomes must be non-negative integers"""
+    df_a, df_b, df_c = _load_family_dfs("poisson")
+    arguments = {
+        "outcome_variable": "num_awards",
+        "predictor_variables": ["prog", "math"],
+        "family": "poisson",
+    }
+
+    for bad_value in (0.5, -1):
+        df_a_bad = deepcopy(df_a)
+        df_a_bad["num_awards"] = df_a_bad["num_awards"].astype(float)
+        df_a_bad.loc[df_a_bad.index[0], "num_awards"] = bad_value
+        _, client, databases, org_ids = get_mock_network_poisson([df_a_bad, df_b, df_c])
+        with pytest.raises((DataError, SystemExit)) as excinfo:
+            client.task.create(
+                method="glm",
+                arguments=arguments,
+                organizations=[org_ids[0]],
+                databases=databases,
+            )
+        assert_raised(excinfo, DataError)
+
+
+def test_collinear_predictors_raise_clear_error():
+    """A singular design matrix must raise a clear error, not a raw LinAlgError"""
+    df_a, df_b, df_c = _load_family_dfs("poisson")
+    dfs = []
+    for df in (df_a, df_b, df_c):
+        df = deepcopy(df)
+        df["math2"] = 2 * df["math"]
+        dfs.append(df)
+    _, client, databases, org_ids = get_mock_network_poisson(dfs)
+    arguments = {
+        "outcome_variable": "num_awards",
+        "predictor_variables": ["math", "math2"],
+        "family": "poisson",
+    }
+    with pytest.raises((AlgorithmExecutionError, SystemExit)) as excinfo:
+        client.task.create(
+            method="glm",
+            arguments=arguments,
+            organizations=[org_ids[0]],
+            databases=databases,
+        )
+    assert_raised(excinfo, AlgorithmExecutionError)
