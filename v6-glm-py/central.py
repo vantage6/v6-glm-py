@@ -1,9 +1,11 @@
 """
-This file contains all central algorithm functions. It is important to note
-that the central method is executed on a node, just like any other method.
+The central entry point of the GLM algorithm and its vantage6 orchestration:
+input validation, subtask dispatch and result assembly. The maths live in
+glm_logic.py, the guard functions in privacy_guards.py.
 
-The results in a return statement are sent to the vantage6 server (after
-encryption if that is enabled).
+It is important to note that the central method is executed on a node, just
+like any other method. The results in a return statement are sent to the
+vantage6 server (after encryption if that is enabled).
 """
 
 from functools import reduce
@@ -20,6 +22,8 @@ from vantage6.algorithm.tools.util import get_env_var
 from vantage6.algorithm.tools.exceptions import UserInputError, AlgorithmExecutionError
 
 from .common import Family, get_formula, get_family
+from .glm_logic import compute_central_betas, compute_total_deviance, has_converged
+from .privacy_guards import check_partial_results
 from .constants import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_TOLERANCE,
@@ -97,6 +101,10 @@ def glm(
         The results of the GLM computation, including the coefficients and details of
         the computation.
     """
+    # Normalise the family name once, so that all downstream checks and
+    # comparisons are case-insensitive
+    family = family.strip().lower()
+
     # Select all organizations in the collaboration/study if not provided by the user
     if not organizations_to_include:
         organizations = client.organization.list()
@@ -112,6 +120,8 @@ def glm(
         predictor_variables,
         survival_sensor_column,
         link_function,
+        tolerance_level,
+        max_iterations,
     )
 
     if not formula and outcome_variable:
@@ -134,7 +144,7 @@ def glm(
             iteration=iteration,
             client=client,
             formula=formula,
-            family=family.lower(),
+            family=family,
             categorical_predictors=categorical_predictors,
             survival_sensor_column=survival_sensor_column,
             tolerance_level=tolerance_level,
@@ -153,6 +163,16 @@ def glm(
             warning(" - Maximum number of iterations reached!")
             break
         iteration += 1
+
+    # A negative or non-finite final deviance means the model could not be fitted -
+    # e.g. the binomial log link driving a fitted probability outside (0, 1). Stop
+    # with a clear error instead of reporting it as a converged result.
+    if not np.isfinite(deviance["new"]) or deviance["new"] < 0:
+        raise AlgorithmExecutionError(
+            "The model could not be fitted: the final deviance is negative or "
+            "non-finite. With the binomial family and the log link, this happens "
+            "when a fitted probability leaves the (0, 1) interval."
+        )
 
     # after the iteration, return the final results
     info("Preparing final results")
@@ -272,7 +292,8 @@ def _do_iteration(
 
     # compute central betas from the partial betas
     info("Computing central betas")
-    new_betas = _compute_central_betas(partial_betas, family)
+    info("Summing contributions of partial betas")
+    new_betas = compute_central_betas(partial_betas, family)
     info(" - Central betas obtained!")
 
     # compute the deviance for each of the nodes
@@ -292,123 +313,12 @@ def _do_iteration(
         link_function=link_function,
     )
 
-    total_deviance = _compute_deviance(deviance_partials)
+    total_deviance = compute_total_deviance(deviance_partials)
     info(" - Deviance computed!")
 
-    # check if the algorithm has converged
-    converged = False
-    if total_deviance["new"] == 0:
-        # Safety check to avoid division by zero
-        converged = True
-    convergence_criterion = (
-        abs(total_deviance["old"] - total_deviance["new"]) / total_deviance["new"]
-    )
-    if convergence_criterion < tolerance_level:
-        converged = True
+    # check if the algorithm has converged (R's convergence criterion)
+    converged = has_converged(total_deviance, tolerance_level)
     return converged, new_betas, total_deviance
-
-
-def _compute_central_betas(
-    partial_betas: list[dict],
-    family: str,
-) -> dict:
-    """
-    Compute the central beta coefficients from the partial beta coefficients
-
-    Parameters
-    ----------
-    partial_betas : list[dict]
-        The partial beta coefficients from the nodes
-    family : str
-        The family of the GLM
-
-    Returns
-    -------
-    dict
-        A dictionary containing the central beta coefficients and related metadata
-    """
-    # sum the contributions of the partial betas
-    info("Summing contributions of partial betas")
-    total_observations = sum([partial["num_observations"] for partial in partial_betas])
-    sum_observations = sum([partial["sum_y"] for partial in partial_betas])
-
-    y_average = sum_observations / total_observations
-
-    XTX_sum = reduce(
-        lambda x, y: x + y, [pd.DataFrame(partial["XTX"]) for partial in partial_betas]
-    )
-    XTz_sum = reduce(
-        lambda x, y: x + y, [pd.DataFrame(partial["XTz"]) for partial in partial_betas]
-    )
-    dispersion_sum = sum(
-        [
-            partial["dispersion"]
-            for partial in partial_betas
-            if partial["dispersion"] is not None
-        ]
-    )
-    num_observations = sum([partial["num_observations"] for partial in partial_betas])
-    # TODO is this always correct? What if one of the categorical predictors has
-    # different levels between parties?
-    num_variables = partial_betas[0]["num_variables"]
-
-    if family == Family.GAUSSIAN.value:
-        dispersion = dispersion_sum / (num_observations - num_variables)
-        is_dispersion_estimated = True
-    else:
-        dispersion = 1
-        is_dispersion_estimated = False
-
-    info("Updating betas")
-
-    XTX_np = XTX_sum.to_numpy()
-    XTz_np = XTz_sum.to_numpy()
-
-    beta_estimates = np.linalg.solve(XTX_np, XTz_np).flatten()
-    std_error_betas = np.sqrt(np.diag(np.linalg.inv(XTX_np) * dispersion))
-
-    # add the indices back to the beta estimates
-    indices = pd.DataFrame(partial_betas[0]["XTX"]).index
-    beta_estimates = pd.Series(beta_estimates, index=indices)
-    std_error_betas = pd.Series(std_error_betas, index=indices)
-
-    return {
-        "beta_estimates": beta_estimates.to_dict(),
-        "std_error_betas": std_error_betas.to_dict(),
-        "dispersion": dispersion,
-        "is_dispersion_estimated": is_dispersion_estimated,
-        "num_observations": num_observations,
-        "num_variables": num_variables,
-        "y_average": y_average,
-    }
-
-
-def _compute_deviance(
-    partial_deviances: list[dict],
-) -> dict:
-    """
-    Compute the total deviance from the partial deviances
-
-    Parameters
-    ----------
-    partial_deviances : list[dict]
-        The partial deviances from the nodes
-
-    Returns
-    -------
-    dict
-        A dictionary containing the total deviance for the null, old, and new models
-    """
-    total_deviance_null = sum(
-        [partial["deviance_null"] for partial in partial_deviances]
-    )
-    total_deviance_old = sum([partial["deviance_old"] for partial in partial_deviances])
-    total_deviance_new = sum([partial["deviance_new"] for partial in partial_deviances])
-    return {
-        "null": total_deviance_null,
-        "old": total_deviance_old,
-        "new": total_deviance_new,
-    }
 
 
 def _compute_local_betas(
@@ -487,7 +397,7 @@ def _compute_local_betas(
     info("Results obtained!")
 
     # check that each node provided complete results
-    _check_partial_results(
+    check_partial_results(
         results,
         ["XTX", "XTz", "dispersion", "num_observations", "num_variables", "sum_y"],
     )
@@ -581,27 +491,9 @@ def _compute_partial_deviance(
     info("Results obtained!")
 
     # check that each node provided complete results
-    _check_partial_results(results, ["deviance_null", "deviance_old", "deviance_new"])
+    check_partial_results(results, ["deviance_null", "deviance_old", "deviance_new"])
 
     return results
-
-
-def _check_partial_results(results: list[dict], required_keys: list[str]) -> None:
-    """
-    Check that each of the partial results contains complete data
-    """
-    for result in results:
-        if result is None:
-            raise AlgorithmExecutionError(
-                "At least one of the nodes returned invalid result. Please check the "
-                "logs."
-            )
-        for key in required_keys:
-            if key not in result:
-                raise AlgorithmExecutionError(
-                    "At least one of the nodes returned incomplete result. Please check"
-                    " the logs."
-                )
 
 
 def _check_input(
@@ -612,6 +504,8 @@ def _check_input(
     predictor_variables: list[str] | None,
     survival_sensor_column: str | None,
     link_function: str | None = None,
+    tolerance_level: float = DEFAULT_TOLERANCE,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
 ) -> None:
     """
     Check that the input is valid
@@ -621,7 +515,7 @@ def _check_input(
     organizations_to_include : list[int]
         The organizations to include in the computation
     family : str
-        The family of the GLM
+        The family of the GLM (already normalised to lowercase)
     formula : str | None
         The formula to use for the GLM
     outcome_variable : str | None
@@ -632,6 +526,10 @@ def _check_input(
         The survival_sensor_column value
     link_function : str, optional
         The link function to use for binomial family
+    tolerance_level : float, optional
+        The tolerance level for the convergence of the algorithm
+    max_iterations : int, optional
+        The maximum number of iterations for the algorithm
 
     Raises
     ------
@@ -642,7 +540,16 @@ def _check_input(
         raise UserInputError("No organizations provided in the input.")
 
     # call get_family to check if the family is valid
-    get_family(family.lower(), link_function)
+    get_family(family, link_function)
+
+    if max_iterations < 1:
+        raise UserInputError(
+            f"max_iterations must be at least 1, got {max_iterations}."
+        )
+    if tolerance_level <= 0:
+        raise UserInputError(
+            f"tolerance_level must be greater than 0, got {tolerance_level}."
+        )
 
     min_orgs = get_env_var(
         ENVVAR_MINIMUM_ORGANIZATIONS, DEFAULT_MINIMUM_ORGANIZATIONS, as_type="int"
@@ -671,13 +578,13 @@ def _check_input(
         )
 
     # Add validation for link_function function
-    if link_function and family.lower() != Family.BINOMIAL.value:
+    if link_function and family != Family.BINOMIAL.value:
         raise UserInputError(
             f"Link function '{link_function}' specified but family is not binomial. "
             "Link function can only be used with the binomial family."
         )
 
-    if link_function and family.lower() == Family.BINOMIAL.value:
+    if link_function and family == Family.BINOMIAL.value:
         valid_links = ["logit", "log"]
         if link_function not in valid_links:
             raise UserInputError(
@@ -744,13 +651,11 @@ def _get_categorical_levels(
     info("Results obtained!")
 
     # now we have the categorical levels for each organization, and we need to merge
-    # them into a single dictionary
+    # them into a single dictionary: the deterministic union of all nodes' levels,
+    # so that every node builds the same design columns in the same order
     categorical_levels = {}
     for node_levels in results:
         for col, col_levels in node_levels.items():
-            if col not in categorical_levels:
-                categorical_levels[col] = col_levels
-            else:
-                categorical_levels[col] = list(set(col_levels))
+            categorical_levels.setdefault(col, set()).update(col_levels)
 
-    return categorical_levels
+    return {col: sorted(levels, key=str) for col, levels in categorical_levels.items()}

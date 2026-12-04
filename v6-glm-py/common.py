@@ -7,20 +7,9 @@ import statsmodels.api as sm
 from formulaic import Formula
 
 from vantage6.common import info
-from vantage6.algorithm.tools.util import get_env_var
-from vantage6.algorithm.tools.exceptions import (
-    UserInputError,
-    PrivacyThresholdViolation,
-    NodePermissionException,
-    DataError,
-)
+from vantage6.algorithm.tools.exceptions import UserInputError
 
-from .constants import (
-    DEFAULT_MINIMUM_ROWS,
-    ENVVAR_ALLOWED_COLUMNS,
-    ENVVAR_DISALLOWED_COLUMNS,
-    ENVVAR_MINIMUM_ROWS,
-)
+from .privacy_guards import check_dataframe_min_rows_and_columns, check_outcome
 
 
 class Family(str, Enum):
@@ -57,9 +46,9 @@ def get_family(family: str, link_function: str | None = None) -> Family:
         return sm.families.Poisson()
     elif family == Family.BINOMIAL.value:
         # Handle custom link function for binomial family
-        if link_function == 'log':
-            return sm.families.Binomial(sm.families.links.log())
-        elif link_function == 'logit' or link_function is None:
+        if link_function == "log":
+            return sm.families.Binomial(sm.families.links.Log())
+        elif link_function == "logit" or link_function is None:
             return sm.families.Binomial()  # default uses logit link_function
     elif family == Family.GAUSSIAN.value:
         return sm.families.Gaussian()
@@ -225,16 +214,20 @@ class GLMDataManager:
         self.mu_start: pd.Series | None = None
 
         self._privacy_checks()
+        self._check_outcome()
 
-        # Additional check for binomial family with log link_function
-        if self.family_str == Family.BINOMIAL.value and self.link_function == 'log':
-            # Check if response variable contains only 0s and 1s
-            unique_values = set(self.y.squeeze().unique())
-            if not unique_values.issubset({0, 1}):
-                raise DataError(
-                    "For binomial family with log link_function (relative risks), "
-                    "the response variable must contain only 0s and 1s."
-                )
+    def _check_outcome(self) -> None:
+        """
+        Check that the outcome variable is valid for the chosen family.
+
+        Raises
+        ------
+        DataError
+            If the outcome variable contains values that are impossible for
+            the chosen family. The offending values are not included in the
+            error message.
+        """
+        check_outcome(self.y, self.family_str, self.link_function)
 
     def compute_eta(
         self, is_first_iteration: bool, betas: pd.Series | None
@@ -344,10 +337,69 @@ class GLMDataManager:
             A tuple containing the predictor variable y and the design matrix X
         """
         info("Creating design matrix X and predictor variable y")
+        if categorical_levels:
+            # Seed every categorical column with the global levels, so that every
+            # node builds the same design columns in the same order - including
+            # nodes that lack the reference level or any other level
+            for col, levels in categorical_levels.items():
+                if col in self.df.columns:
+                    self.df[col] = self.df[col].astype(
+                        pd.CategoricalDtype(categories=levels)
+                    )
         y, X = Formula(self.formula).get_model_matrix(self.df)
         X.columns = self._simplify_column_names(X.columns)
-        X = self._add_missing_categorical_levels(X, categorical_levels)
+        X = self._harmonise_design_columns(X, categorical_levels)
         return y, X
+
+    def _harmonise_design_columns(
+        self, design_matrix: pd.DataFrame, categorical_levels: dict | None
+    ) -> pd.DataFrame:
+        """
+        Make the design columns identical on every node: drop the reference
+        level's dummy column if the formula engine kept it, add columns for
+        levels missing on this node as all-zero, and order the columns
+        deterministically
+        """
+        if categorical_levels is None:
+            return design_matrix
+
+        references = self._reference_levels(categorical_levels)
+        for col, col_levels in categorical_levels.items():
+            # only harmonise columns the formula actually encodes as categorical
+            if not (
+                f"C({col}" in self.formula
+                or any(c.startswith(f"{col}[T.") for c in design_matrix.columns)
+            ):
+                continue
+            reference = references.get(col)
+            for level in col_levels:
+                column_name = f"{col}[T.{level}]"
+                if reference is not None and str(level) == str(reference):
+                    design_matrix = design_matrix.drop(
+                        columns=[column_name], errors="ignore"
+                    )
+                elif column_name not in design_matrix.columns:
+                    design_matrix[column_name] = 0
+
+        dummy_columns = sorted(c for c in design_matrix.columns if "[T." in c)
+        other_columns = [c for c in design_matrix.columns if "[T." not in c]
+        return design_matrix.reindex(columns=other_columns + dummy_columns)
+
+    def _reference_levels(self, categorical_levels: dict) -> dict:
+        """
+        The reference level per categorical column: the explicit Treatment
+        reference in the formula if present, else the first global level
+        """
+        references = {}
+        for match in re.finditer(
+            r"C\(([^,]+), Treatment\(reference=([^)]+)\)\)", self.formula
+        ):
+            col = match.group(1).strip()
+            ref = match.group(2).strip().strip("'\"")
+            references[col] = ref
+        for col, levels in categorical_levels.items():
+            references.setdefault(col, levels[0])
+        return references
 
     def _add_missing_categorical_levels(
         self, design_matrix: pd.DataFrame, categorical_levels: dict | None
@@ -365,7 +417,9 @@ class GLMDataManager:
             existing_levels = self.df[col].unique()
             missing_levels = set(col_levels) - set(existing_levels)
             for level in missing_levels:
-                design_matrix[f"{col}[T.{level}]"] = 0
+                column_name = f"{col}[T.{level}]"
+                if column_name not in design_matrix.columns:
+                    design_matrix[column_name] = 0
         return design_matrix
 
     def _privacy_checks(self) -> None:
@@ -377,50 +431,10 @@ class GLMDataManager:
         PrivacyThresholdViolation
             If the data contains too few values for at least one category of a
             categorical variable.
+        NodePermissionException
+            If a requested column is not allowed by the node administrator.
         """
-        # check if dataframe is long enough
-        min_rows = get_env_var(
-            ENVVAR_MINIMUM_ROWS, default=DEFAULT_MINIMUM_ROWS, as_type="int"
-        )
-        if len(self.df) < min_rows:
-            raise PrivacyThresholdViolation(
-                f"Data contains less than {min_rows} rows. Refusing to "
-                "handle this computation, as it may lead to privacy issues."
-            )
-
-        # check which columns the formula needs. These require some additional checks
-        columns_used = Formula(self.formula).required_variables
-
-        # check that a column has at least required number of non-null values
-        for col in columns_used:
-            if self.df[col].count() < min_rows:
-                raise PrivacyThresholdViolation(
-                    f"Column {col} contains less than {min_rows} non-null values. "
-                    "Refusing to handle this computation, as it may lead to privacy "
-                    "issues."
-                )
-
-        # Check if requested columns are allowed to be used for GLM by node admin
-        allowed_columns = get_env_var(ENVVAR_ALLOWED_COLUMNS)
-        if allowed_columns:
-            allowed_columns = allowed_columns.split(",")
-            for col in columns_used:
-                if col not in allowed_columns:
-                    raise NodePermissionException(
-                        f"The node administrator does not allow '{col}' to be requested"
-                        " in this algorithm computation. Please contact the node "
-                        "administrator for more information."
-                    )
-        non_allowed_collumns = get_env_var(ENVVAR_DISALLOWED_COLUMNS)
-        if non_allowed_collumns:
-            non_allowed_collumns = non_allowed_collumns.split(",")
-            for col in columns_used:
-                if col in non_allowed_collumns:
-                    raise NodePermissionException(
-                        f"The node administrator does not allow '{col}' to be requested"
-                        " in this algorithm computation. Please contact the node "
-                        "administrator for more information."
-                    )
+        check_dataframe_min_rows_and_columns(self.df, self.formula)
 
     @staticmethod
     def _simplify_column_names(columns: pd.Index) -> pd.Index:
